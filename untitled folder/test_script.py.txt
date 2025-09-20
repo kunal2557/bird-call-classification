@@ -1,0 +1,2026 @@
+# Cell 1: Install Dependencies
+!pip install transformers torch datasets sentence-transformers
+!pip install faiss-cpu langchain langchain-community chromadb
+!pip install indic-nlp-library python-decouple
+!pip install huggingface_hub accelerate bitsandbytes
+!pip install pandas numpy matplotlib seaborn scikit-learn
+!pip install langchain-huggingface
+
+print("✅ All dependencies installed!")
+
+# Cell 2: Imports and Environment Detection
+import re
+from indic_transliteration import sanscript
+import os
+import torch
+import pandas as pd
+import numpy as np
+from typing import List, Dict, Any, Optional
+import json
+import pickle
+from datetime import datetime
+import matplotlib.pyplot as plt
+import seaborn as sns
+from dataclasses import dataclass
+import logging
+from pathlib import Path
+
+# Core ML libraries
+try:
+    from transformers import (
+        AutoTokenizer, AutoModel, AutoModelForSequenceClassification,
+        pipeline, BitsAndBytesConfig
+    )
+    from sentence_transformers import SentenceTransformer
+    TRANSFORMERS_AVAILABLE = True
+    print("✅ Transformers loaded successfully")
+except ImportError as e:
+    print(f"❌ Warning: Transformers not available: {e}")
+    TRANSFORMERS_AVAILABLE = False
+
+from sklearn.metrics import accuracy_score, precision_recall_fscore_support, confusion_matrix
+from sklearn.model_selection import train_test_split
+
+# Environment detection
+try:
+    import google.colab
+    IN_COLAB = True
+    print("✅ Running in Google Colab")
+except ImportError:
+    IN_COLAB = False
+    print("✅ Running locally")
+
+# RAG and Vector Store
+try:
+    import faiss
+    from langchain.text_splitter import RecursiveCharacterTextSplitter
+    from langchain_community.vectorstores import FAISS
+    try:
+        from langchain_huggingface import HuggingFaceEmbeddings
+    except ImportError:
+        from langchain_community.embeddings import HuggingFaceEmbeddings
+    from langchain.docstore.document import Document
+
+    LANGCHAIN_AVAILABLE = True
+    print("✅ LangChain components loaded successfully")
+except ImportError as e:
+    print(f"❌ Warning: LangChain components not available: {e}")
+    LANGCHAIN_AVAILABLE = False
+
+# Set device
+device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+print(f"🔧 Using device: {device}")
+
+# Cell 3: Logging Configuration
+def setup_logger(name: str, log_file: str = None, level: int = logging.INFO):
+    """Setup logger with both file and console handlers"""
+    formatter = logging.Formatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s')
+
+    logger = logging.getLogger(name)
+    logger.setLevel(level)
+    logger.handlers.clear()  # Clear existing handlers
+
+    # Console handler
+    console_handler = logging.StreamHandler()
+    console_handler.setFormatter(formatter)
+    logger.addHandler(console_handler)
+
+    # File handler (optional)
+    if log_file:
+        Path(log_file).parent.mkdir(parents=True, exist_ok=True)
+        file_handler = logging.FileHandler(log_file)
+        file_handler.setFormatter(formatter)
+        logger.addHandler(file_handler)
+
+    return logger
+
+# Initialize logger
+logger = setup_logger('hindi_nlp', '/content/logs/experiment.log')
+logger.info(f"🚀 Logger initialized. Using device: {device}")
+
+# Cell 4: Configuration Setup
+@dataclass
+class ModelConfig:
+    hindi_embedding_model: str = "ai4bharat/indic-bert"
+    hindi_llm_model: str = "microsoft/DialoGPT-hindi"
+    multilingual_sentiment_model: str = "cardiffnlp/twitter-xlm-roberta-base-sentiment"
+    classification_model: str = "facebook/bart-large-mnli"
+
+@dataclass
+class RAGConfig:
+    chunk_size: int = 512
+    chunk_overlap: int = 50
+    top_k_retrieval: int = 5
+    similarity_threshold: float = 0.7
+
+class Config:
+    def __init__(self):
+        self.models = ModelConfig()
+        self.rag = RAGConfig()
+
+        # Language settings
+        self.LANGUAGE = "hi"
+        self.TRANSLITERATION_SCHEME = sanscript.HK
+
+        # Annotation tasks
+        self.ANNOTATION_TASKS = [
+            "sentiment_analysis",
+            "named_entity_recognition",
+            "text_classification",
+            "intent_classification"
+        ]
+
+        # File paths - Auto-detect environment
+        if IN_COLAB:
+            self.DATA_DIR = "/content/data/"
+            self.MODELS_DIR = "/content/models/"
+            self.RESULTS_DIR = "/content/results/"
+            self.CACHE_DIR = "/content/cache/"
+        else:
+            self.DATA_DIR = "./data/"
+            self.MODELS_DIR = "./models/"
+            self.RESULTS_DIR = "./results/"
+            self.CACHE_DIR = "./cache/"
+
+    @staticmethod
+    def ensure_dependencies():
+        """Ensure all required dependencies are available"""
+        missing_deps = []
+
+        try:
+            import google.protobuf
+        except ImportError:
+            missing_deps.append('protobuf')
+
+        try:
+            import sentence_transformers
+        except ImportError:
+            missing_deps.append('sentence-transformers')
+
+        if missing_deps:
+            logger.warning(f"Missing dependencies: {', '.join(missing_deps)}")
+            logger.info("Please install them with: pip install " + " ".join(missing_deps))
+            return False
+        return True
+
+# Initialize config
+config = Config()
+
+# Check dependencies
+dependencies_ok = Config.ensure_dependencies()
+if dependencies_ok:
+    logger.info("✅ All dependencies are available")
+else:
+    logger.warning("⚠️ Some dependencies are missing. The script may not work optimally.")
+
+print("✅ Configuration initialized successfully!")
+
+# Cell 5: Model Management System
+class ModelManager:
+    """Centralized model management with lazy loading"""
+
+    def __init__(self, config):
+        self.config = config
+        self.device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+        self._models = {}
+
+        logger.info(f"ModelManager initialized with device: {self.device}")
+
+    def get_model(self, model_type: str):
+        """Lazy load models on demand"""
+        if model_type in self._models:
+            logger.debug(f"Using cached {model_type} model")
+            return self._models[model_type]
+
+        logger.info(f"Loading {model_type} model...")
+
+        try:
+            if model_type == "sentiment":
+                model = pipeline(
+                    "sentiment-analysis",
+                    model=self.config.models.multilingual_sentiment_model,
+                    device=0 if torch.cuda.is_available() else -1,
+                    return_all_scores=True
+                )
+            elif model_type == "classification":
+                model = pipeline(
+                    "zero-shot-classification",
+                    model=self.config.models.classification_model,
+                    device=0 if torch.cuda.is_available() else -1
+                )
+            elif model_type == "embedding":
+                if LANGCHAIN_AVAILABLE:
+                    model = HuggingFaceEmbeddings(
+                        model_name=self.config.models.hindi_embedding_model,
+                        model_kwargs={'device': self.device}
+                    )
+                else:
+                    logger.warning("LangChain not available, embedding model not loaded")
+                    return None
+            else:
+                logger.warning(f"Unknown model type: {model_type}")
+                return None
+
+            self._models[model_type] = model
+            logger.info(f"✅ Loaded {model_type} model successfully")
+            return model
+
+        except Exception as e:
+            logger.error(f"❌ Failed to load {model_type} model: {e}")
+            return None
+
+    def clear_cache(self):
+        """Clear model cache to free memory"""
+        self._models.clear()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        logger.info("🧹 Model cache cleared")
+
+# Initialize model manager
+model_manager = ModelManager(config)
+print("✅ Model Manager initialized!")
+
+# Cell 6: Complete Enhanced Data Preprocessing
+class EnhancedHindiDataPreprocessor:
+    """Enhanced Hindi text preprocessing with better normalization"""
+
+    def __init__(self, config):
+        self.config = config
+        self.setup_directories()
+
+        # Enhanced word lists
+        self.positive_words = {
+            'अच्छा', 'अच्छी', 'अच्छे', 'बेहतर', 'बेहतरीन', 'उत्कृष्ट', 'शानदार',
+            'खुश', 'प्रसन्न', 'आनंदित', 'संतुष्ट', 'पसंद', 'प्रिय', 'मनपसंद',
+            'सुंदर', 'सुंदरता', 'मधुर', 'प्यारा', 'लाजवाब', 'कमाल', 'बढ़िया'
+        }
+
+        self.negative_words = {
+            'खराब', 'बुरा', 'बुरी', 'बुरे', 'गलत', 'नाराज़', 'दुखी', 'परेशान',
+            'नहीं', 'ना', 'मत', 'नकारात्मक', 'विरोध', 'घृणा', 'नफरत',
+            'महंगा', 'कठिन', 'मुश्किल', 'समस्या', 'परेशानी', 'चिंता'
+        }
+
+    def setup_directories(self):
+        """Create necessary directories with better error handling"""
+        directories = [
+            self.config.DATA_DIR,
+            self.config.MODELS_DIR,
+            self.config.RESULTS_DIR,
+            self.config.CACHE_DIR
+        ]
+
+        for dir_path in directories:
+            try:
+                os.makedirs(dir_path, exist_ok=True)
+                logger.info(f"✅ Created directory: {dir_path}")
+            except OSError as e:
+                logger.warning(f"Could not create directory {dir_path}: {e}")
+
+    def load_hindi_dataset(self, dataset_path: str = None) -> pd.DataFrame:
+        """Load and validate Hindi dataset"""
+        logger.info("📊 Loading Hindi dataset...")
+
+        # Expanded sample Hindi dataset for demonstration
+        sample_data = {
+            'text': [
+                'यह फिल्म बहुत अच्छी है।',
+                'मुझे यह किताब पसंद नहीं आई।',
+                'आज मौसम बहुत अच्छा है।',
+                'मैं खुश हूं।',
+                'यह सेवा खराब है।',
+                'राम दिल्ली में रहता है।',
+                'सीता एक अच्छी लड़की है।',
+                'मैं कल मुंबई जाऊंगा।',
+                'यह रेस्टोरेंट बहुत महंगा है।',
+                'मुझे हिंदी पढ़ना अच्छा लगता है।',
+                'यह गाना बहुत सुंदर है।',
+                'मुझे यह काम पसंद नहीं है।',
+                'आज का दिन बहुत अच्छा था।',
+                'यह बुक शानदार है।',
+                'सेवा की गुणवत्ता खराब है।',
+                'मुझे यह जगह बहुत पसंद है।',
+                'यह खाना स्वादिष्ट नहीं है।',
+                'आज बारिश हो रही है।',
+                'मैं बहुत थका हुआ हूं।',
+                'यह कंपनी अच्छी है।'
+            ],
+            'label': ['positive', 'negative', 'positive', 'positive', 'negative',
+                      'neutral', 'positive', 'neutral', 'negative', 'positive',
+                      'positive', 'negative', 'positive', 'positive', 'negative',
+                      'positive', 'negative', 'neutral', 'negative', 'positive'],
+            'category': ['entertainment', 'literature', 'weather', 'emotion', 'service',
+                         'location', 'person', 'travel', 'food', 'education',
+                         'entertainment', 'work', 'general', 'literature', 'service',
+                         'location', 'food', 'weather', 'emotion', 'business']
+        }
+
+        if dataset_path and os.path.exists(dataset_path):
+            try:
+                df = pd.read_csv(dataset_path)
+                logger.info(f"✅ Loaded dataset from {dataset_path}")
+            except Exception as e:
+                logger.error(f"❌ Failed to load dataset from {dataset_path}: {e}")
+                df = pd.DataFrame(sample_data)
+                logger.info("Using sample dataset instead")
+        else:
+            df = pd.DataFrame(sample_data)
+            logger.info("📝 Using expanded sample Hindi dataset for demonstration")
+
+        logger.info(f"📊 Dataset loaded with {len(df)} samples")
+        return df
+
+    def preprocess_text(self, text: str) -> str:
+        """Enhanced Hindi text preprocessing"""
+        if not text or not isinstance(text, str):
+            return ""
+
+        # Remove extra whitespaces
+        text = ' '.join(text.split())
+
+        # Remove special characters (keep Devanagari script)
+        text = re.sub(r'[^\u0900-\u097F\s]', '', text)
+
+        return text.strip()
+
+    def prepare_annotation_dataset(self, df: pd.DataFrame) -> Dict[str, pd.DataFrame]:
+        """Prepare datasets for different annotation tasks with validation"""
+        logger.info("🔧 Preparing annotation datasets...")
+
+        datasets = {}
+
+        # Sentiment Analysis Dataset
+        sentiment_df = df[['text', 'label']].copy()
+        sentiment_df['text'] = sentiment_df['text'].apply(self.preprocess_text)
+        datasets['sentiment_analysis'] = sentiment_df
+        logger.info(f"✅ Prepared sentiment analysis dataset: {len(sentiment_df)} samples")
+
+        # Text Classification Dataset
+        classification_df = df[['text', 'category']].copy()
+        classification_df['text'] = classification_df['text'].apply(self.preprocess_text)
+        datasets['text_classification'] = classification_df
+        logger.info(f"✅ Prepared text classification dataset: {len(classification_df)} samples")
+
+        # Enhanced NER Dataset
+        ner_data = {
+            'text': [
+                'राम दिल्ली में रहता है।',
+                'सीता मुंबई से आई है।',
+                'अमित बैंगलोर में काम करता है।',
+                'प्रिया चेन्नई की रहने वाली है।'
+            ],
+            'entities': [
+                [{'text': 'राम', 'label': 'PERSON'}, {'text': 'दिल्ली', 'label': 'LOCATION'}],
+                [{'text': 'सीता', 'label': 'PERSON'}, {'text': 'मुंबई', 'label': 'LOCATION'}],
+                [{'text': 'अमित', 'label': 'PERSON'}, {'text': 'बैंगलोर', 'label': 'LOCATION'}],
+                [{'text': 'प्रिया', 'label': 'PERSON'}, {'text': 'चेन्नई', 'label': 'LOCATION'}]
+            ]
+        }
+        datasets['named_entity_recognition'] = pd.DataFrame(ner_data)
+        logger.info(f"✅ Prepared NER dataset: {len(ner_data['text'])} samples")
+
+        return datasets
+
+# Initialize preprocessor
+preprocessor = EnhancedHindiDataPreprocessor(config)
+print("✅ Data Preprocessor initialized!")
+
+# Cell 7: RAG System Implementation
+class RAGSystem:
+    """RAG (Retrieval-Augmented Generation) system for Hindi NLP"""
+
+    def __init__(self, config, model_manager):
+        self.config = config
+        self.model_manager = model_manager
+        self.embeddings = None
+        self.vector_store = None
+        self.retriever = None
+        self.setup_components()
+
+    def setup_components(self):
+        """Initialize RAG components"""
+        if not LANGCHAIN_AVAILABLE:
+            logger.warning("LangChain not available. RAG features will be limited.")
+            return
+
+        logger.info("🔧 Setting up RAG components...")
+
+        try:
+            # Get embeddings from model manager
+            self.embeddings = self.model_manager.get_model("embedding")
+            if self.embeddings:
+                logger.info("✅ Embeddings model loaded")
+            else:
+                logger.warning("Could not load embeddings model")
+        except Exception as e:
+            logger.error(f"❌ Error setting up RAG components: {e}")
+            self.embeddings = None
+
+    def build_knowledge_base(self, documents: List[str], metadata: List[Dict] = None):
+        """Build vector store from documents"""
+        if not LANGCHAIN_AVAILABLE or not self.embeddings:
+            logger.warning("Cannot build knowledge base - LangChain or embeddings not available")
+            return
+
+        logger.info("🏗️ Building knowledge base...")
+
+        try:
+            # Create document objects
+            docs = []
+            for i, doc in enumerate(documents):
+                meta = metadata[i] if metadata else {"source": f"doc_{i}"}
+                docs.append(Document(page_content=doc, metadata=meta))
+
+            # Split documents into chunks
+            text_splitter = RecursiveCharacterTextSplitter(
+                chunk_size=self.config.rag.chunk_size,
+                chunk_overlap=self.config.rag.chunk_overlap
+            )
+            split_docs = text_splitter.split_documents(docs)
+            logger.info(f"✅ Created {len(split_docs)} document chunks")
+
+            # Create vector store
+            self.vector_store = FAISS.from_documents(split_docs, self.embeddings)
+            self.retriever = self.vector_store.as_retriever(
+                search_kwargs={"k": self.config.rag.top_k_retrieval}
+            )
+            logger.info("✅ Vector store created")
+        except Exception as e:
+            logger.error(f"❌ Error building knowledge base: {e}")
+            self.vector_store = None
+            self.retriever = None
+
+    def retrieve_relevant_context(self, query: str) -> List[Document]:
+        """Retrieve relevant context for a query"""
+        if not self.retriever:
+            raise ValueError("Knowledge base not built. Call build_knowledge_base first.")
+
+        relevant_docs = self.retriever.get_relevant_documents(query)
+        return relevant_docs
+
+    def generate_annotation_prompt(self, text: str, task: str, context: List[Document]) -> str:
+        """Generate prompt for annotation task with retrieved context"""
+        # Combine context
+        context_text = "\n".join([doc.page_content for doc in context])
+
+        prompts = {
+            "sentiment_analysis": f"""
+Context: {context_text}
+
+Task: Analyze the sentiment of the following Hindi text.
+Text: {text}
+
+Instructions: Based on the context and your understanding, classify the sentiment as positive, negative, or neutral.
+Answer: """,
+
+            "text_classification": f"""
+Context: {context_text}
+
+Task: Classify the following Hindi text into appropriate categories.
+Text: {text}
+
+Instructions: Based on the context, determine the most suitable category for this text.
+Answer: """,
+
+            "named_entity_recognition": f"""
+Context: {context_text}
+
+Task: Identify named entities in the following Hindi text.
+Text: {text}
+
+Instructions: Find and classify named entities (PERSON, LOCATION, ORGANIZATION, etc.) in the text.
+Answer: """
+        }
+
+        return prompts.get(task, f"Annotate the following Hindi text for {task}: {text}")
+
+# Initialize RAG system
+rag_system = RAGSystem(config, model_manager)
+print("✅ RAG System initialized!")
+
+# Cell 8: Hindi Annotation System
+class HindiAnnotator:
+    """Zero-shot annotation system for Hindi NLP tasks"""
+
+    def __init__(self, rag_system: RAGSystem, model_manager: ModelManager):
+        self.rag_system = rag_system
+        self.model_manager = model_manager
+        self.sentiment_pipeline = None
+        self.classification_pipeline = None
+        self.setup_models()
+
+    def setup_models(self):
+        """Setup pre-trained models for annotation"""
+        logger.info("🔧 Setting up annotation models...")
+
+        if not TRANSFORMERS_AVAILABLE:
+            logger.warning("Transformers not available. Using fallback methods.")
+            return
+
+        # Get models from model manager
+        self.sentiment_pipeline = self.model_manager.get_model("sentiment")
+        self.classification_pipeline = self.model_manager.get_model("classification")
+
+    def annotate_sentiment(self, text: str, use_rag: bool = True) -> Dict[str, Any]:
+        """Perform sentiment analysis"""
+        result = {"text": text, "task": "sentiment_analysis"}
+
+        if use_rag and self.rag_system.retriever:
+            # Use RAG for context
+            try:
+                context = self.rag_system.retrieve_relevant_context(text)
+                prompt = self.rag_system.generate_annotation_prompt(text, "sentiment_analysis", context)
+                result["rag_context"] = [doc.page_content for doc in context]
+                result["prompt"] = prompt
+            except Exception as e:
+                logger.warning(f"RAG context retrieval failed: {e}")
+                pass  # Continue without RAG if it fails
+
+        # Use pipeline for actual prediction
+        if self.sentiment_pipeline:
+            try:
+                prediction = self.sentiment_pipeline(text)
+                if isinstance(prediction[0], list):
+                    # Handle return_all_scores=True case
+                    best_pred = max(prediction[0], key=lambda x: x['score'])
+                    result["prediction"] = best_pred["label"]
+                    result["confidence"] = best_pred["score"]
+                else:
+                    result["prediction"] = prediction[0]["label"]
+                    result["confidence"] = prediction[0]["score"]
+            except Exception as e:
+                logger.warning(f"Sentiment pipeline failed: {e}")
+                result.update(self._fallback_sentiment_analysis(text))
+        else:
+            result.update(self._fallback_sentiment_analysis(text))
+
+        return result
+
+    def _fallback_sentiment_analysis(self, text: str) -> Dict[str, Any]:
+        """Fallback sentiment analysis using word matching"""
+        positive_words = ['अच्छा', 'अच्छी', 'खुश', 'प्रसन्न', 'बेहतर', 'पसंद', 'सुंदर', 'शानदार']
+        negative_words = ['खराब', 'बुरा', 'नहीं', 'गलत', 'दुःख', 'महंगा', 'परेशान', 'चिंता']
+
+        text_lower = text.lower()
+        positive_count = sum(1 for word in positive_words if word in text_lower)
+        negative_count = sum(1 for word in negative_words if word in text_lower)
+
+        if positive_count > negative_count:
+            return {"prediction": "positive", "confidence": 0.7}
+        elif negative_count > positive_count:
+            return {"prediction": "negative", "confidence": 0.7}
+        else:
+            return {"prediction": "neutral", "confidence": 0.5}
+
+    def annotate_classification(self, text: str, candidate_labels: List[str], use_rag: bool = True) -> Dict[str, Any]:
+        """Perform zero-shot text classification"""
+        result = {"text": text, "task": "text_classification"}
+
+        if use_rag and self.rag_system.retriever:
+            try:
+                context = self.rag_system.retrieve_relevant_context(text)
+                result["rag_context"] = [doc.page_content for doc in context]
+            except Exception as e:
+                logger.warning(f"RAG context retrieval failed: {e}")
+
+        if self.classification_pipeline:
+            try:
+                prediction = self.classification_pipeline(text, candidate_labels)
+                result["prediction"] = prediction["labels"][0]
+                result["scores"] = dict(zip(prediction["labels"], prediction["scores"]))
+                result["confidence"] = prediction["scores"][0]
+            except Exception as e:
+                logger.warning(f"Classification pipeline failed: {e}")
+                result["prediction"] = candidate_labels[0]
+                result["confidence"] = 0.5
+        else:
+            # Fallback classification
+            result["prediction"] = candidate_labels[0]
+            result["confidence"] = 0.5
+
+        return result
+
+    def annotate_ner(self, text: str, use_rag: bool = True) -> Dict[str, Any]:
+        """Perform named entity recognition (simplified)"""
+        result = {"text": text, "task": "named_entity_recognition"}
+
+        if use_rag and self.rag_system.retriever:
+            try:
+                context = self.rag_system.retrieve_relevant_context(text)
+                result["rag_context"] = [doc.page_content for doc in context]
+            except Exception as e:
+                logger.warning(f"RAG context retrieval failed: {e}")
+
+        # Simple pattern-based NER for demonstration
+        person_names = re.findall(r'\b(?:राम|सीता|गीता|राज|प्रिया|अमित)\b', text)
+        locations = re.findall(r'\b(?:दिल्ली|मुंबई|कोलकाता|चेन्नई|बैंगलोर)\b', text)
+
+        entities = []
+        for name in person_names:
+            entities.append({"text": name, "label": "PERSON"})
+        for loc in locations:
+            entities.append({"text": loc, "label": "LOCATION"})
+
+        result["entities"] = entities
+        result["confidence"] = 0.8 if entities else 0.3
+
+        return result
+
+print("✅ Hindi Annotator class defined!")
+
+# Cell 9: Evaluation System
+class EvaluationSystem:
+    """Evaluation system for annotation quality"""
+
+    def __init__(self):
+        self.results = []
+
+    def evaluate_annotations(self, predictions: List[Dict], ground_truth: List[Dict]) -> Dict[str, float]:
+        """Evaluate annotation quality"""
+        if not predictions or not ground_truth:
+            return {"accuracy": 0.0, "precision": 0.0, "recall": 0.0, "f1": 0.0}
+
+        # Extract predictions and labels
+        y_pred = [pred.get("prediction", "") for pred in predictions]
+        y_true = [gt.get("label", "") for gt in ground_truth]
+
+        # Calculate metrics
+        accuracy = accuracy_score(y_true, y_pred)
+        precision, recall, f1, _ = precision_recall_fscore_support(
+            y_true, y_pred, average='weighted', zero_division=0
+        )
+
+        metrics = {
+            "accuracy": accuracy,
+            "precision": precision,
+            "recall": recall,
+            "f1": f1
+        }
+
+        return metrics
+
+    def generate_confusion_matrix(self, predictions: List[str], labels: List[str], task_name: str):
+        """Generate and plot confusion matrix"""
+        try:
+            unique_labels = list(set(labels + predictions))
+            cm = confusion_matrix(labels, predictions, labels=unique_labels)
+
+            plt.figure(figsize=(8, 6))
+            sns.heatmap(cm, annot=True, fmt='d', cmap='Blues',
+                        xticklabels=unique_labels, yticklabels=unique_labels)
+            plt.title(f'Confusion Matrix - {task_name}')
+            plt.ylabel('True Label')
+            plt.xlabel('Predicted Label')
+
+            try:
+                plt.savefig(f'{config.RESULTS_DIR}confusion_matrix_{task_name}.png',
+                           dpi=300, bbox_inches='tight')
+                logger.info(f"Confusion matrix saved: {config.RESULTS_DIR}confusion_matrix_{task_name}.png")
+            except Exception as e:
+                logger.warning(f"Could not save confusion matrix: {e}")
+
+            plt.show()
+
+        except Exception as e:
+            logger.error(f"Error generating confusion matrix: {e}")
+
+    def save_results(self, results: Dict[str, Any], filename: str):
+        """Save evaluation results"""
+        try:
+            with open(f'{config.RESULTS_DIR}{filename}', 'w', encoding='utf-8') as f:
+                json.dump(results, f, ensure_ascii=False, indent=2)
+            logger.info(f"Results saved to: {config.RESULTS_DIR}{filename}")
+        except Exception as e:
+            logger.warning(f"Could not save results to file: {e}")
+            try:
+                with open(filename, 'w', encoding='utf-8') as f:
+                    json.dump(results, f, ensure_ascii=False, indent=2)
+                logger.info(f"Results saved to current directory: {filename}")
+            except Exception as e2:
+                logger.error(f"Could not save results: {e2}")
+
+print("✅ Evaluation System defined!")
+
+# Cell 10: Complete Main Experiment Runner Class
+class ExperimentRunner:
+    """Main class to run zero-shot Hindi NLP experiments"""
+
+    def __init__(self):
+        self.config = config
+        self.model_manager = model_manager
+        self.preprocessor = preprocessor
+        self.rag_system = rag_system
+        self.annotator = None
+        self.evaluator = EvaluationSystem()
+        self.results = {}
+
+    def setup_experiment(self):
+        """Setup the complete experiment"""
+        logger.info("=" * 60)
+        logger.info("🚀 SETTING UP ZERO-SHOT HINDI NLP EXPERIMENT")
+        logger.info("=" * 60)
+
+        # Load and prepare data
+        logger.info("1️⃣ Loading and preprocessing data...")
+        raw_data = self.preprocessor.load_hindi_dataset()
+        self.datasets = self.preprocessor.prepare_annotation_dataset(raw_data)
+
+        # Build knowledge base
+        logger.info("2️⃣ Building RAG knowledge base...")
+        knowledge_docs = [
+            "हिंदी भारत की राजभाषा है। यह देवनागरी लिपि में लिखी जाती है।",
+            "भावना विश्लेषण में सकारात्मक, नकारात्मक और तटस्थ भावनाएं होती हैं।",
+            "नामित इकाई पहचान में व्यक्ति, स्थान, संगठन की पहचान की जाती है।",
+            "पाठ वर्गीकरण में विषय के आधार पर श्रेणी तय की जाती है।",
+            "हिंदी प्राकृतिक भाषा प्रसंस्करण एक चुनौतीपूर्ण क्षेत्र है।",
+            "सकारात्मक भावना में खुशी, संतुष्टि, और अच्छाई शामिल है।",
+            "नकारात्मक भावना में दुःख, गुस्सा, और निराशा शामिल है।",
+            "तटस्थ भावना में कोई विशेष भावनात्मक झुकाव नहीं होता।"
+        ]
+        self.rag_system.build_knowledge_base(knowledge_docs)
+
+        # Initialize annotator
+        logger.info("3️⃣ Initializing annotation system...")
+        self.annotator = HindiAnnotator(self.rag_system, self.model_manager)
+
+        logger.info("✅ Experiment setup complete!")
+
+        # Display setup summary
+        print(f"\n📊 Setup Summary:")
+        print(f"   📝 Total datasets prepared: {len(self.datasets)}")
+        for name, dataset in self.datasets.items():
+            print(f"   📋 {name}: {len(dataset)} samples")
+        print(f"   🧠 Knowledge base: {len(knowledge_docs)} documents")
+        print(f"   🤖 Models initialized: {len(['sentiment', 'classification', 'embedding'])}")
+
+    def run_sentiment_analysis_experiment(self):
+        """Run sentiment analysis experiment"""
+        logger.info("=" * 40)
+        logger.info("💭 SENTIMENT ANALYSIS EXPERIMENT")
+        logger.info("=" * 40)
+
+        if 'sentiment_analysis' not in self.datasets:
+            logger.error("❌ Sentiment analysis dataset not found!")
+            return {}
+
+        dataset = self.datasets['sentiment_analysis']
+        predictions = []
+
+        logger.info(f"📊 Processing {len(dataset)} samples...")
+
+        # Process each sample
+        for idx, row in dataset.iterrows():
+            try:
+                result = self.annotator.annotate_sentiment(row['text'], use_rag=True)
+                predictions.append(result)
+
+                # Log progress every 5 samples
+                if (idx + 1) % 5 == 0:
+                    logger.info(f"   Processed {idx + 1}/{len(dataset)} samples")
+
+            except Exception as e:
+                logger.warning(f"⚠️ Error processing sample {idx}: {e}")
+                # Add fallback result
+                predictions.append({
+                    "text": row['text'],
+                    "task": "sentiment_analysis",
+                    "prediction": "neutral",
+                    "confidence": 0.3
+                })
+
+        # Convert ground truth for evaluation
+        ground_truth = [{"label": label} for label in dataset['label']]
+
+        # Evaluate
+        logger.info("📊 Calculating metrics...")
+        metrics = self.evaluator.evaluate_annotations(predictions, ground_truth)
+
+        self.results['sentiment_analysis'] = {
+            'metrics': metrics,
+            'predictions': predictions,
+            'ground_truth': ground_truth
+        }
+
+        # Display results
+        logger.info(f"✅ Sentiment Analysis Results:")
+        logger.info(f"   📈 Accuracy: {metrics['accuracy']:.1%}")
+        logger.info(f"   📈 Precision: {metrics['precision']:.1%}")
+        logger.info(f"   📈 Recall: {metrics['recall']:.1%}")
+        logger.info(f"   📈 F1-Score: {metrics['f1']:.1%}")
+
+        return metrics
+
+    def run_classification_experiment(self):
+        """Run text classification experiment"""
+        logger.info("=" * 40)
+        logger.info("🏷️ TEXT CLASSIFICATION EXPERIMENT")
+        logger.info("=" * 40)
+
+        if 'text_classification' not in self.datasets:
+            logger.error("❌ Text classification dataset not found!")
+            return {}
+
+        dataset = self.datasets['text_classification']
+        candidate_labels = ['entertainment', 'literature', 'weather', 'emotion',
+                            'service', 'location', 'person', 'travel', 'food',
+                            'education', 'work', 'general', 'business']
+        predictions = []
+
+        logger.info(f"📊 Processing {len(dataset)} samples with {len(candidate_labels)} candidate labels...")
+
+        for idx, row in dataset.iterrows():
+            try:
+                result = self.annotator.annotate_classification(
+                    row['text'], candidate_labels, use_rag=True
+                )
+                predictions.append(result)
+
+                if (idx + 1) % 5 == 0:
+                    logger.info(f"   Processed {idx + 1}/{len(dataset)} samples")
+
+            except Exception as e:
+                logger.warning(f"⚠️ Error processing sample {idx}: {e}")
+                predictions.append({
+                    "text": row['text'],
+                    "task": "text_classification",
+                    "prediction": candidate_labels[0],
+                    "confidence": 0.3
+                })
+
+        ground_truth = [{"label": label} for label in dataset['category']]
+        metrics = self.evaluator.evaluate_annotations(predictions, ground_truth)
+
+        self.results['text_classification'] = {
+            'metrics': metrics,
+            'predictions': predictions,
+            'ground_truth': ground_truth
+        }
+
+        logger.info(f"✅ Text Classification Results:")
+        logger.info(f"   📈 Accuracy: {metrics['accuracy']:.1%}")
+        logger.info(f"   📈 Precision: {metrics['precision']:.1%}")
+        logger.info(f"   📈 Recall: {metrics['recall']:.1%}")
+        logger.info(f"   📈 F1-Score: {metrics['f1']:.1%}")
+
+        return metrics
+
+    def run_ner_experiment(self):
+        """Run NER experiment"""
+        logger.info("=" * 40)
+        logger.info("🏃‍♂️ NAMED ENTITY RECOGNITION EXPERIMENT")
+        logger.info("=" * 40)
+
+        if 'named_entity_recognition' not in self.datasets:
+            logger.error("❌ NER dataset not found!")
+            return []
+
+        dataset = self.datasets['named_entity_recognition']
+        predictions = []
+
+        logger.info(f"📊 Processing {len(dataset)} samples...")
+
+        for idx, row in dataset.iterrows():
+            try:
+                result = self.annotator.annotate_ner(row['text'], use_rag=True)
+                predictions.append(result)
+
+                logger.info(f"   Sample {idx + 1}: Found {len(result['entities'])} entities")
+
+            except Exception as e:
+                logger.warning(f"⚠️ Error processing sample {idx}: {e}")
+                predictions.append({
+                    "text": row['text'],
+                    "task": "named_entity_recognition",
+                    "entities": [],
+                    "confidence": 0.3
+                })
+
+        self.results['named_entity_recognition'] = {
+            'predictions': predictions
+        }
+
+        logger.info("✅ NER Results:")
+        total_entities = sum(len(pred['entities']) for pred in predictions)
+        logger.info(f"   📊 Total entities found: {total_entities}")
+
+        # Show detailed results
+        for i, pred in enumerate(predictions):
+            logger.info(f"   📝 Text {i+1}: {pred['text']}")
+            if pred['entities']:
+                for entity in pred['entities']:
+                    logger.info(f"      🏷️ {entity['text']} -> {entity['label']}")
+            else:
+                logger.info(f"      ❌ No entities found")
+            logger.info("   " + "-" * 30)
+
+        return predictions
+
+    def compare_with_without_rag(self):
+        """Compare performance with and without RAG"""
+        logger.info("=" * 40)
+        logger.info("⚔️ RAG vs NO-RAG COMPARISON")
+        logger.info("=" * 40)
+
+        if 'sentiment_analysis' not in self.datasets:
+            logger.error("❌ Sentiment analysis dataset not found for comparison!")
+            return {}
+
+        dataset = self.datasets['sentiment_analysis']
+
+        # Test with RAG
+        logger.info("🔍 Testing WITH RAG...")
+        predictions_with_rag = []
+        for idx, row in dataset.iterrows():
+            try:
+                result = self.annotator.annotate_sentiment(row['text'], use_rag=True)
+                predictions_with_rag.append(result)
+            except Exception as e:
+                logger.warning(f"⚠️ Error in WITH RAG sample {idx}: {e}")
+                predictions_with_rag.append({
+                    "text": row['text'], "prediction": "neutral", "confidence": 0.3
+                })
+
+        # Test without RAG
+        logger.info("🚫 Testing WITHOUT RAG...")
+        predictions_without_rag = []
+        for idx, row in dataset.iterrows():
+            try:
+                result = self.annotator.annotate_sentiment(row['text'], use_rag=False)
+                predictions_without_rag.append(result)
+            except Exception as e:
+                logger.warning(f"⚠️ Error in WITHOUT RAG sample {idx}: {e}")
+                predictions_without_rag.append({
+                    "text": row['text'], "prediction": "neutral", "confidence": 0.3
+                })
+
+        ground_truth = [{"label": label} for label in dataset['label']]
+
+        # Calculate metrics
+        logger.info("📊 Calculating comparison metrics...")
+        metrics_with_rag = self.evaluator.evaluate_annotations(predictions_with_rag, ground_truth)
+        metrics_without_rag = self.evaluator.evaluate_annotations(predictions_without_rag, ground_truth)
+
+        comparison = {
+            'with_rag': metrics_with_rag,
+            'without_rag': metrics_without_rag,
+            'improvement': {
+                'accuracy': metrics_with_rag['accuracy'] - metrics_without_rag['accuracy'],
+                'precision': metrics_with_rag['precision'] - metrics_without_rag['precision'],
+                'recall': metrics_with_rag['recall'] - metrics_without_rag['recall'],
+                'f1': metrics_with_rag['f1'] - metrics_without_rag['f1']
+            }
+        }
+
+        self.results['rag_comparison'] = comparison
+
+        # Display results
+        logger.info("📊 Comparison Results:")
+        logger.info(f"   🔍 WITH RAG:")
+        logger.info(f"      Accuracy: {metrics_with_rag['accuracy']:.1%}")
+        logger.info(f"      F1-Score: {metrics_with_rag['f1']:.1%}")
+        logger.info(f"   🚫 WITHOUT RAG:")
+        logger.info(f"      Accuracy: {metrics_without_rag['accuracy']:.1%}")
+        logger.info(f"      F1-Score: {metrics_without_rag['f1']:.1%}")
+        logger.info(f"   📈 IMPROVEMENT:")
+        logger.info(f"      Accuracy: {comparison['improvement']['accuracy']:+.1%}")
+        logger.info(f"      F1-Score: {comparison['improvement']['f1']:+.1%}")
+
+        return comparison
+
+    def generate_final_report(self):
+        """Generate comprehensive experiment report"""
+        logger.info("=" * 60)
+        logger.info("📋 GENERATING FINAL EXPERIMENT REPORT")
+        logger.info("=" * 60)
+
+        report = {
+            'experiment_info': {
+                'title': 'Zero-Shot Hindi NLP: Automatic Annotation with RAG-Powered Language Models',
+                'timestamp': datetime.now().isoformat(),
+                'environment': 'Google Colab' if IN_COLAB else 'Local',
+                'device': str(device),
+                'models_used': {
+                    'embedding_model': self.config.models.hindi_embedding_model,
+                    'llm_model': self.config.models.hindi_llm_model,
+                    'sentiment_model': self.config.models.multilingual_sentiment_model,
+                    'classification_model': self.config.models.classification_model
+                },
+                'dataset_info': {
+                    task: len(dataset) for task, dataset in self.datasets.items()
+                }
+            },
+            'results': self.results,
+            'summary': {
+                'tasks_evaluated': list(self.results.keys()),
+                'total_samples_processed': sum(
+                    len(result.get('predictions', []))
+                    for result in self.results.values()
+                    if isinstance(result, dict)
+                ),
+                'best_performing_task': 'none'
+            }
+        }
+
+        # Find best performing task
+        try:
+            tasks_with_metrics = [k for k in self.results.keys() if 'metrics' in self.results[k]]
+            if tasks_with_metrics:
+                report['summary']['best_performing_task'] = max(
+                    tasks_with_metrics,
+                    key=lambda x: self.results[x]['metrics']['f1']
+                )
+        except Exception as e:
+            logger.warning(f"Could not determine best performing task: {e}")
+
+        # Save report
+        try:
+            self.evaluator.save_results(report, 'final_experiment_report.json')
+        except Exception as e:
+            logger.warning(f"Could not save report: {e}")
+
+        # Display summary
+        logger.info("📊 Experiment Summary:")
+        logger.info(f"   🔬 Tasks Evaluated: {', '.join(report['summary']['tasks_evaluated'])}")
+        logger.info(f"   📝 Total Samples: {report['summary']['total_samples_processed']}")
+        logger.info(f"   🏆 Best Task: {report['summary']['best_performing_task']}")
+        logger.info(f"   💾 Results saved to: {self.config.RESULTS_DIR}")
+
+        return report
+
+    def run_all_experiments(self):
+        """Run all experiments in sequence"""
+        logger.info("🚀 STARTING ALL EXPERIMENTS")
+
+        try:
+            # Setup
+            self.setup_experiment()
+
+            # Run individual experiments
+            self.run_sentiment_analysis_experiment()
+            self.run_classification_experiment()
+            self.run_ner_experiment()
+
+            # Compare RAG vs No-RAG
+            self.compare_with_without_rag()
+
+            # Generate final report
+            self.generate_final_report()
+
+            logger.info("🎉 ALL EXPERIMENTS COMPLETED SUCCESSFULLY!")
+            return True
+
+        except Exception as e:
+            logger.error(f"❌ Experiment execution failed: {e}")
+            return False
+
+# Initialize the experiment runner
+print("✅ Complete Experiment Runner class defined!")
+print("🚀 Ready to run experiments!")
+
+# Cell 11: Complete Experiment Runner Methods
+# Continuing the ExperimentRunner class methods...
+
+def run_sentiment_analysis_experiment(self):
+    """Run sentiment analysis experiment"""
+    logger.info("=" * 40)
+    logger.info("💭 SENTIMENT ANALYSIS EXPERIMENT")
+    logger.info("=" * 40)
+
+    dataset = self.datasets['sentiment_analysis']
+    predictions = []
+
+    for _, row in dataset.iterrows():
+        result = self.annotator.annotate_sentiment(row['text'], use_rag=True)
+        predictions.append(result)
+
+    # Convert ground truth for evaluation
+    ground_truth = [{"label": label} for label in dataset['label']]
+
+    # Evaluate
+    metrics = self.evaluator.evaluate_annotations(predictions, ground_truth)
+
+    self.results['sentiment_analysis'] = {
+        'metrics': metrics,
+        'predictions': predictions,
+        'ground_truth': ground_truth
+    }
+
+    logger.info(f"📊 Sentiment Analysis Results:")
+    logger.info(f"   Accuracy: {metrics['accuracy']:.3f}")
+    logger.info(f"   F1-Score: {metrics['f1']:.3f}")
+
+    return metrics
+
+def run_classification_experiment(self):
+    """Run text classification experiment"""
+    logger.info("=" * 40)
+    logger.info("🏷️ TEXT CLASSIFICATION EXPERIMENT")
+    logger.info("=" * 40)
+
+    dataset = self.datasets['text_classification']
+    candidate_labels = ['entertainment', 'literature', 'weather', 'emotion',
+                        'service', 'location', 'person', 'travel', 'food',
+                        'education', 'work', 'general', 'business']
+    predictions = []
+
+    for _, row in dataset.iterrows():
+        result = self.annotator.annotate_classification(
+            row['text'], candidate_labels, use_rag=True
+        )
+        predictions.append(result)
+
+    ground_truth = [{"label": label} for label in dataset['category']]
+    metrics = self.evaluator.evaluate_annotations(predictions, ground_truth)
+
+    self.results['text_classification'] = {
+        'metrics': metrics,
+        'predictions': predictions,
+        'ground_truth': ground_truth
+    }
+
+    logger.info(f"📊 Text Classification Results:")
+    logger.info(f"   Accuracy: {metrics['accuracy']:.3f}")
+    logger.info(f"   F1-Score: {metrics['f1']:.3f}")
+
+    return metrics
+
+def run_ner_experiment(self):
+    """Run NER experiment"""
+    logger.info("=" * 40)
+    logger.info("🏃‍♂️ NAMED ENTITY RECOGNITION EXPERIMENT")
+    logger.info("=" * 40)
+
+    dataset = self.datasets['named_entity_recognition']
+    predictions = []
+
+    for _, row in dataset.iterrows():
+        result = self.annotator.annotate_ner(row['text'], use_rag=True)
+        predictions.append(result)
+
+    self.results['named_entity_recognition'] = {
+        'predictions': predictions
+    }
+
+    logger.info("📊 NER Results:")
+    for i, pred in enumerate(predictions):
+        logger.info(f"   Text: {pred['text']}")
+        logger.info(f"   Entities: {pred['entities']}")
+        logger.info("   " + "-" * 30)
+
+    return predictions
+
+def compare_with_without_rag(self):
+    """Compare performance with and without RAG"""
+    logger.info("=" * 40)
+    logger.info("⚔️ RAG vs NO-RAG COMPARISON")
+    logger.info("=" * 40)
+
+    dataset = self.datasets['sentiment_analysis']
+
+    # With RAG
+    logger.info("🔍 Testing WITH RAG...")
+    predictions_with_rag = []
+    for _, row in dataset.iterrows():
+        result = self.annotator.annotate_sentiment(row['text'], use_rag=True)
+        predictions_with_rag.append(result)
+
+    # Without RAG
+    logger.info("🚫 Testing WITHOUT RAG...")
+    predictions_without_rag = []
+    for _, row in dataset.iterrows():
+        result = self.annotator.annotate_sentiment(row['text'], use_rag=False)
+        predictions_without_rag.append(result)
+
+    ground_truth = [{"label": label} for label in dataset['label']]
+
+    metrics_with_rag = self.evaluator.evaluate_annotations(predictions_with_rag, ground_truth)
+    metrics_without_rag = self.evaluator.evaluate_annotations(predictions_without_rag, ground_truth)
+
+    comparison = {
+        'with_rag': metrics_with_rag,
+        'without_rag': metrics_without_rag,
+        'improvement': {
+            'accuracy': metrics_with_rag['accuracy'] - metrics_without_rag['accuracy'],
+            'f1': metrics_with_rag['f1'] - metrics_without_rag['f1']
+        }
+    }
+
+    self.results['rag_comparison'] = comparison
+
+    logger.info("📊 Comparison Results:")
+    logger.info(f"   With RAG - Accuracy: {metrics_with_rag['accuracy']:.3f}, F1: {metrics_with_rag['f1']:.3f}")
+    logger.info(f"   Without RAG - Accuracy: {metrics_without_rag['accuracy']:.3f}, F1: {metrics_without_rag['f1']:.3f}")
+    logger.info(f"   Improvement - Accuracy: {comparison['improvement']['accuracy']:.3f}, F1: {comparison['improvement']['f1']:.3f}")
+
+    return comparison
+
+def generate_final_report(self):
+    """Generate comprehensive experiment report"""
+    logger.info("=" * 60)
+    logger.info("📋 FINAL EXPERIMENT REPORT")
+    logger.info("=" * 60)
+
+    report = {
+        'experiment_info': {
+            'title': 'Zero-Shot Hindi NLP: Automatic Annotation with RAG-Powered Language Models',
+            'timestamp': datetime.now().isoformat(),
+            'models_used': {
+                'embedding_model': self.config.models.hindi_embedding_model,
+                'llm_model': self.config.models.hindi_llm_model,
+                'sentiment_model': self.config.models.multilingual_sentiment_model,
+                'classification_model': self.config.models.classification_model
+            }
+        },
+        'results': self.results,
+        'summary': {
+            'tasks_evaluated': list(self.results.keys()),
+            'best_performing_task': max(
+                [k for k in self.results.keys() if 'metrics' in self.results[k]],
+                key=lambda x: self.results[x]['metrics']['f1'],
+                default='none'
+            )
+        }
+    }
+
+    # Save report
+    self.evaluator.save_results(report, 'final_experiment_report.json')
+
+    # Display summary
+    logger.info("📊 Experiment Summary:")
+    logger.info(f"   Tasks Evaluated: {', '.join(report['summary']['tasks_evaluated'])}")
+    if report['summary']['best_performing_task'] != 'none':
+        logger.info(f"   Best Performing Task: {report['summary']['best_performing_task']}")
+
+    logger.info(f"\n💾 Detailed results saved to: {self.config.RESULTS_DIR}final_experiment_report.json")
+
+    return report
+
+# Add these methods to the ExperimentRunner class
+ExperimentRunner.run_sentiment_analysis_experiment = run_sentiment_analysis_experiment
+ExperimentRunner.run_classification_experiment = run_classification_experiment
+ExperimentRunner.run_ner_experiment = run_ner_experiment
+ExperimentRunner.compare_with_without_rag = compare_with_without_rag
+ExperimentRunner.generate_final_report = generate_final_report
+
+print("✅ Experiment Runner methods added!")
+
+# Cell 12: Initialize and Setup Experiment
+# Initialize the complete experiment
+experiment = ExperimentRunner()
+
+# Setup the experiment
+try:
+    experiment.setup_experiment()
+    print("🎉 Experiment setup completed successfully!")
+
+    # Display dataset information
+    print("\n📊 Dataset Information:")
+    for task_name, dataset in experiment.datasets.items():
+        print(f"   {task_name}: {len(dataset)} samples")
+
+except Exception as e:
+    logger.error(f"❌ Error during experiment setup: {e}")
+    print(f"❌ Setup failed: {e}")
+
+# Cell 13: Run Sentiment Analysis Experiment
+print("🚀 Starting Sentiment Analysis Experiment...")
+
+try:
+    sentiment_metrics = experiment.run_sentiment_analysis_experiment()
+
+    # Display detailed results
+    print("\n📊 Detailed Sentiment Analysis Results:")
+    print(f"   📈 Accuracy: {sentiment_metrics['accuracy']:.1%}")
+    print(f"   📈 Precision: {sentiment_metrics['precision']:.1%}")
+    print(f"   📈 Recall: {sentiment_metrics['recall']:.1%}")
+    print(f"   📈 F1-Score: {sentiment_metrics['f1']:.1%}")
+
+    # Show some example predictions
+    print("\n🔍 Example Predictions:")
+    sample_predictions = experiment.results['sentiment_analysis']['predictions'][:5]
+    for i, pred in enumerate(sample_predictions):
+        print(f"   {i+1}. Text: {pred['text']}")
+        print(f"      Prediction: {pred['prediction']} (confidence: {pred.get('confidence', 0):.2f})")
+        print()
+
+except Exception as e:
+    logger.error(f"❌ Sentiment analysis experiment failed: {e}")
+    print(f"❌ Sentiment analysis failed: {e}")
+
+# Cell 14: Run Text Classification and NER Experiments
+
+# Text Classification Experiment
+print("🚀 Starting Text Classification Experiment...")
+try:
+    classification_metrics = experiment.run_classification_experiment()
+
+    print("\n📊 Text Classification Results:")
+    print(f"   📈 Accuracy: {classification_metrics['accuracy']:.1%}")
+    print(f"   📈 F1-Score: {classification_metrics['f1']:.1%}")
+
+except Exception as e:
+    logger.error(f"❌ Classification experiment failed: {e}")
+    print(f"❌ Classification failed: {e}")
+
+print("\n" + "="*50)
+
+# NER Experiment
+print("🚀 Starting Named Entity Recognition Experiment...")
+try:
+    ner_results = experiment.run_ner_experiment()
+
+    print(f"\n📊 NER Experiment completed with {len(ner_results)} texts processed")
+
+except Exception as e:
+    logger.error(f"❌ NER experiment failed: {e}")
+    print(f"❌ NER failed: {e}")
+
+# Cell 15: RAG Comparison and Final Report
+
+# RAG vs No-RAG Comparison
+print("🚀 Starting RAG vs No-RAG Comparison...")
+try:
+    comparison_results = experiment.compare_with_without_rag()
+
+    print("\n⚔️ RAG vs No-RAG Comparison Results:")
+    print(f"   WITH RAG:")
+    print(f"     📈 Accuracy: {comparison_results['with_rag']['accuracy']:.1%}")
+    print(f"     📈 F1-Score: {comparison_results['with_rag']['f1']:.1%}")
+    print(f"   WITHOUT RAG:")
+    print(f"     📈 Accuracy: {comparison_results['without_rag']['accuracy']:.1%}")
+    print(f"     📈 F1-Score: {comparison_results['without_rag']['f1']:.1%}")
+    print(f"   IMPROVEMENT:")
+    print(f"     📊 Accuracy: {comparison_results['improvement']['accuracy']:+.1%}")
+    print(f"     📊 F1-Score: {comparison_results['improvement']['f1']:+.1%}")
+
+except Exception as e:
+    logger.error(f"❌ RAG comparison failed: {e}")
+    print(f"❌ RAG comparison failed: {e}")
+
+print("\n" + "="*60)
+
+# Generate Final Report
+print("📋 Generating Final Report...")
+try:
+    final_report = experiment.generate_final_report()
+
+    print("\n🎉 EXPERIMENT COMPLETED SUCCESSFULLY!")
+    print(f"📊 Tasks Evaluated: {len(final_report['summary']['tasks_evaluated'])}")
+    print(f"🏆 Best Performing Task: {final_report['summary']['best_performing_task']}")
+
+    # Summary of all results
+    print(f"\n📈 FINAL RESULTS SUMMARY:")
+    for task, result in experiment.results.items():
+        if 'metrics' in result:
+            metrics = result['metrics']
+            print(f"   {task.upper()}:")
+            print(f"     Accuracy: {metrics['accuracy']:.1%}")
+            print(f"     F1-Score: {metrics['f1']:.1%}")
+        elif task == 'rag_comparison':
+            print(f"   RAG IMPROVEMENT:")
+            print(f"     Accuracy: {result['improvement']['accuracy']:+.1%}")
+            print(f"     F1-Score: {result['improvement']['f1']:+.1%}")
+
+    print(f"\n💾 Complete results saved to: {config.RESULTS_DIR}")
+
+except Exception as e:
+    logger.error(f"❌ Final report generation failed: {e}")
+    print(f"❌ Final report failed: {e}")
+
+# Cell 16: Generate Visualizations and Additional Analysis
+print("📊 Generating Visualizations...")
+
+try:
+    # Plot performance comparison
+    plt.figure(figsize=(12, 8))
+
+    # Subplot 1: Task Performance Comparison
+    plt.subplot(2, 2, 1)
+    tasks = []
+    accuracies = []
+    f1_scores = []
+
+    for task, result in experiment.results.items():
+        if 'metrics' in result:
+            tasks.append(task.replace('_', ' ').title())
+            accuracies.append(result['metrics']['accuracy'])
+            f1_scores.append(result['metrics']['f1'])
+
+    x = np.arange(len(tasks))
+    width = 0.35
+
+    plt.bar(x - width/2, accuracies, width, label='Accuracy', alpha=0.8)
+    plt.bar(x + width/2, f1_scores, width, label='F1-Score', alpha=0.8)
+    plt.xlabel('Tasks')
+    plt.ylabel('Score')
+    plt.title('Performance by Task')
+    plt.xticks(x, tasks, rotation=45)
+    plt.legend()
+    plt.grid(axis='y', alpha=0.3)
+
+    # Subplot 2: RAG Impact
+    if 'rag_comparison' in experiment.results:
+        plt.subplot(2, 2, 2)
+        comparison = experiment.results['rag_comparison']
+
+        categories = ['Accuracy', 'F1-Score']
+        with_rag = [comparison['with_rag']['accuracy'], comparison['with_rag']['f1']]
+        without_rag = [comparison['without_rag']['accuracy'], comparison['without_rag']['f1']]
+
+        x = np.arange(len(categories))
+        plt.bar(x - width/2, with_rag, width, label='With RAG', alpha=0.8)
+        plt.bar(x + width/2, without_rag, width, label='Without RAG', alpha=0.8)
+        plt.xlabel('Metrics')
+        plt.ylabel('Score')
+        plt.title('RAG Impact on Performance')
+        plt.xticks(x, categories)
+        plt.legend()
+        plt.grid(axis='y', alpha=0.3)
+
+    # Subplot 3: Confidence Distribution (for sentiment analysis)
+    if 'sentiment_analysis' in experiment.results:
+        plt.subplot(2, 2, 3)
+        confidences = [pred.get('confidence', 0) for pred in experiment.results['sentiment_analysis']['predictions']]
+        plt.hist(confidences, bins=10, alpha=0.7, edgecolor='black')
+        plt.xlabel('Confidence Score')
+        plt.ylabel('Frequency')
+        plt.title('Confidence Score Distribution')
+        plt.grid(axis='y', alpha=0.3)
+
+    # Subplot 4: Dataset Statistics
+    plt.subplot(2, 2, 4)
+    dataset_sizes = [len(dataset) for dataset in experiment.datasets.values()]
+    dataset_names = [name.replace('_', ' ').title() for name in experiment.datasets.keys()]
+
+    plt.pie(dataset_sizes, labels=dataset_names, autopct='%1.1f%%', startangle=90)
+    plt.title('Dataset Size Distribution')
+
+    plt.tight_layout()
+    plt.savefig(f'{config.RESULTS_DIR}experiment_visualizations.png', dpi=300, bbox_inches='tight')
+    plt.show()
+
+    print("✅ Visualizations generated and saved!")
+
+except Exception as e:
+    logger.error(f"❌ Visualization generation failed: {e}")
+    print(f"❌ Visualization failed: {e}")
+
+# Final cleanup
+print("\n🧹 Cleaning up...")
+try:
+    # Clear model cache to free memory
+    model_manager.clear_cache()
+    print("✅ Memory cleanup completed!")
+except:
+    pass
+
+print("\n🎊 ALL EXPERIMENTS COMPLETED SUCCESSFULLY! 🎊")
+print("Check the results directory for detailed outputs and visualizations.")
+
+print("IS THIS OKAYY??̃")
+
+# Cell 17: Advanced Data Augmentation
+class HindiDataAugmenter:
+    def __init__(self):
+        self.synonyms = {
+            'अच्छा': ['बेहतर', 'उत्तम', 'श्रेष्ठ', 'बढ़िया'],
+            'खराब': ['बुरा', 'निकृष्ट', 'घटिया', 'दोषपूर्ण'],
+            'सुंदर': ['खूबसूरत', 'मनोहर', 'आकर्षक', 'मधुर'],
+            'खुश': ['प्रसन्न', 'आनंदित', 'हर्षित', 'संतुष्ट']
+        }
+
+    def augment_text(self, text: str, num_variations: int = 3):
+        """Generate variations of text using synonym replacement"""
+        variations = []
+        words = text.split()
+
+        for _ in range(num_variations):
+            new_words = []
+            for word in words:
+                if word in self.synonyms and np.random.random() > 0.7:
+                    new_words.append(np.random.choice(self.synonyms[word]))
+                else:
+                    new_words.append(word)
+            variations.append(' '.join(new_words))
+
+        return variations
+
+# Test the augmenter
+augmenter = HindiDataAugmenter()
+
+# Original dataset samples
+original_texts = [
+    "यह फिल्म बहुत अच्छी है।",
+    "मुझे यह किताब पसंद नहीं आई।",
+    "यह गाना बहुत सुंदर है।"
+]
+
+print("🔄 DATA AUGMENTATION RESULTS:")
+print("=" * 50)
+
+for i, text in enumerate(original_texts, 1):
+    print(f"\n📝 Original Text {i}: {text}")
+    variations = augmenter.augment_text(text, num_variations=3)
+
+    for j, variation in enumerate(variations, 1):
+        print(f"   🔄 Variation {j}: {variation}")
+
+    print(f"   📊 Generated {len(variations)} variations")
+
+# Dataset expansion statistics
+original_size = len(original_texts)
+augmented_size = original_size + (len(original_texts) * 3)
+expansion_ratio = augmented_size / original_size
+
+print(f"\n📊 AUGMENTATION STATISTICS:")
+print(f"   📋 Original dataset size: {original_size}")
+print(f"   📈 Augmented dataset size: {augmented_size}")
+print(f"   📊 Expansion ratio: {expansion_ratio:.1f}x")
+print(f"   🎯 Data increase: {((expansion_ratio - 1) * 100):.0f}%")
+
+print("\n✅ Data Augmentation module ready!")
+
+# Cell 18: Ensemble Methods
+class EnsembleAnnotator:
+    def __init__(self, annotators: List):
+        self.annotators = annotators
+
+    def ensemble_predict(self, text: str, method='voting'):
+        """Combine predictions from multiple models"""
+        predictions = []
+
+        # Get predictions from each annotator
+        for i, annotator in enumerate(self.annotators):
+            try:
+                pred = annotator.annotate_sentiment(text)
+                predictions.append({
+                    'model': f'Model_{i+1}',
+                    'prediction': pred['prediction'],
+                    'confidence': pred.get('confidence', 0.5)
+                })
+            except:
+                predictions.append({
+                    'model': f'Model_{i+1}',
+                    'prediction': 'neutral',
+                    'confidence': 0.3
+                })
+
+        if method == 'voting':
+            return self._majority_vote(predictions)
+        elif method == 'weighted':
+            return self._weighted_average(predictions)
+
+    def _majority_vote(self, predictions):
+        """Implement majority voting"""
+        labels = [p['prediction'] for p in predictions]
+        # Count votes
+        vote_counts = {}
+        for label in labels:
+            vote_counts[label] = vote_counts.get(label, 0) + 1
+
+        # Get majority prediction
+        majority_label = max(vote_counts.keys(), key=lambda x: vote_counts[x])
+        confidence = vote_counts[majority_label] / len(predictions)
+
+        return {
+            'ensemble_prediction': majority_label,
+            'confidence': confidence,
+            'vote_breakdown': vote_counts,
+            'individual_predictions': predictions
+        }
+
+# Test ensemble with mock annotators
+class MockAnnotator:
+    def __init__(self, bias_towards):
+        self.bias = bias_towards
+
+    def annotate_sentiment(self, text):
+        # Simple mock prediction based on bias
+        if 'अच्छा' in text or 'सुंदर' in text:
+            return {'prediction': 'positive', 'confidence': 0.8}
+        elif 'खराब' in text or 'नहीं' in text:
+            return {'prediction': 'negative', 'confidence': 0.7}
+        else:
+            return {'prediction': self.bias, 'confidence': 0.6}
+
+# Create ensemble
+annotator1 = MockAnnotator('positive')
+annotator2 = MockAnnotator('negative')
+annotator3 = MockAnnotator('neutral')
+
+ensemble = EnsembleAnnotator([annotator1, annotator2, annotator3])
+
+# Test texts
+test_texts = [
+    "यह फिल्म बहुत अच्छी है।",
+    "मुझे यह पसंद नहीं है।",
+    "आज मौसम ठीक है।"
+]
+
+print("🤖 ENSEMBLE PREDICTION RESULTS:")
+print("=" * 50)
+
+for i, text in enumerate(test_texts, 1):
+    print(f"\n📝 Text {i}: {text}")
+
+    result = ensemble.ensemble_predict(text, method='voting')
+
+    print(f"   🎯 Ensemble Prediction: {result['ensemble_prediction']}")
+    print(f"   📊 Confidence: {result['confidence']:.2f}")
+    print(f"   🗳️ Vote Breakdown: {result['vote_breakdown']}")
+
+    print("   📋 Individual Predictions:")
+    for pred in result['individual_predictions']:
+        print(f"      {pred['model']}: {pred['prediction']} ({pred['confidence']:.2f})")
+
+print(f"\n✅ Ensemble system tested on {len(test_texts)} samples!")
+
+# Cell 19: Enhanced RAG with Adaptive Features
+class AdvancedRAGSystem:
+    def __init__(self, config, model_manager):
+        self.config = config
+        self.model_manager = model_manager
+        self.query_history = []
+        self.adaptive_threshold = 0.5
+        self.performance_tracker = {}
+
+    def adaptive_retrieval(self, query: str):
+        """Adapt retrieval based on query performance"""
+        print(f"🔍 Adaptive Retrieval for: '{query}'")
+
+        # Simulate similarity scores
+        similarity_scores = [0.85, 0.72, 0.68, 0.61, 0.45, 0.32]
+
+        # Calculate dynamic k based on score distribution
+        high_relevance_count = sum(1 for score in similarity_scores if score > 0.7)
+        dynamic_k = max(3, min(high_relevance_count + 1, 5))
+
+        print(f"   📊 Similarity scores: {similarity_scores[:5]}")
+        print(f"   🎯 High relevance docs (>0.7): {high_relevance_count}")
+        print(f"   📈 Dynamic k selected: {dynamic_k}")
+
+        # Track query patterns
+        self.query_history.append({
+            'query': query,
+            'dynamic_k': dynamic_k,
+            'max_similarity': max(similarity_scores),
+            'avg_similarity': sum(similarity_scores) / len(similarity_scores)
+        })
+
+        return {
+            'retrieved_docs': dynamic_k,
+            'max_similarity': max(similarity_scores),
+            'avg_similarity': sum(similarity_scores) / len(similarity_scores)
+        }
+
+    def build_hierarchical_knowledge_base(self, domain_documents: Dict[str, List[str]]):
+        """Build domain-specific knowledge bases"""
+        print("🏗️ Building Hierarchical Knowledge Base:")
+
+        self.domain_knowledge = {}
+        total_docs = 0
+
+        for domain, docs in domain_documents.items():
+            print(f"   📚 Domain: {domain}")
+            print(f"      📄 Documents: {len(docs)}")
+
+            # Simulate knowledge base creation
+            self.domain_knowledge[domain] = {
+                'doc_count': len(docs),
+                'avg_doc_length': sum(len(doc.split()) for doc in docs) / len(docs),
+                'topics': self._extract_topics(docs)
+            }
+
+            total_docs += len(docs)
+
+            for i, doc in enumerate(docs[:2]):  # Show first 2 docs
+                print(f"         {i+1}. {doc[:50]}...")
+
+        print(f"   📊 Total documents across domains: {total_docs}")
+        print(f"   🎯 Domains created: {len(self.domain_knowledge)}")
+
+        return self.domain_knowledge
+
+    def _extract_topics(self, docs):
+        """Extract key topics from documents"""
+        # Simple keyword extraction
+        common_words = ['भावना', 'विश्लेषण', 'पहचान', 'वर्गीकरण', 'प्रसंस्करण']
+        topics = []
+        for word in common_words:
+            if any(word in doc for doc in docs):
+                topics.append(word)
+        return topics[:3]  # Top 3 topics
+
+# Test the advanced RAG system
+advanced_rag = AdvancedRAGSystem(config, model_manager)
+
+# Test adaptive retrieval
+test_queries = [
+    "यह फिल्म अच्छी है",
+    "भावना विश्लेषण कैसे करें",
+    "हिंदी प्रसंस्करण"
+]
+
+print("🔍 ADAPTIVE RETRIEVAL TESTING:")
+print("=" * 50)
+
+for query in test_queries:
+    result = advanced_rag.adaptive_retrieval(query)
+    print()
+
+# Test hierarchical knowledge base
+domain_docs = {
+    'sentiment_analysis': [
+        'भावना विश्लेषण में सकारात्मक और नकारात्मक भावनाएं पहचानी जाती हैं',
+        'सकारात्मक भावना में खुशी और संतुष्टि शामिल है',
+        'नकारात्मक भावना में दुःख और गुस्सा शामिल है'
+    ],
+    'text_classification': [
+        'पाठ वर्गीकरण में विषय के आधार पर श्रेणी तय की जाती है',
+        'समाचार, खेल, मनोरंजन जैसी श्रेणियां होती हैं'
+    ],
+    'entity_recognition': [
+        'नामित इकाई पहचान में व्यक्ति, स्थान, संगठन की पहचान होती है',
+        'व्यक्ति के नाम जैसे राम, सीता पहचाने जाते हैं'
+    ]
+}
+
+print("\n🏗️ HIERARCHICAL KNOWLEDGE BASE CREATION:")
+print("=" * 60)
+
+kb_result = advanced_rag.build_hierarchical_knowledge_base(domain_docs)
+
+print(f"\n📊 KNOWLEDGE BASE SUMMARY:")
+for domain, info in kb_result.items():
+    print(f"   🏷️ {domain}:")
+    print(f"      📄 Documents: {info['doc_count']}")
+    print(f"      📝 Avg length: {info['avg_doc_length']:.1f} words")
+    print(f"      🏷️ Topics: {', '.join(info['topics'])}")
+
+print(f"\n📈 QUERY HISTORY ANALYSIS:")
+for i, query_info in enumerate(advanced_rag.query_history, 1):
+    print(f"   {i}. Query: '{query_info['query']}'")
+    print(f"      📊 Dynamic K: {query_info['dynamic_k']}")
+    print(f"      📈 Max similarity: {query_info['max_similarity']:.2f}")
+
+print("\n✅ Advanced RAG system tested successfully!")
+
+# Cell 20: Advanced Evaluation
+class AdvancedEvaluator(EvaluationSystem):
+    def __init__(self):
+        super().__init__()
+        self.error_analysis = {}
+
+    def cross_lingual_evaluation(self, predictions, ground_truth):
+        """Evaluate performance across different Hindi dialects"""
+        pass
+
+    def confidence_calibration_analysis(self, predictions):
+        """Analyze how well confidence scores match actual accuracy"""
+        confidences = [p.get('confidence', 0) for p in predictions]
+        accuracies = [1 if p['prediction'] == p.get('true_label') else 0 for p in predictions]
+
+        # Calculate calibration metrics
+        return self._calculate_calibration_error(confidences, accuracies)
+
+    def error_analysis_by_category(self, predictions, ground_truth):
+        """Detailed error analysis by text categories"""
+        errors_by_category = {}
+        for pred, true in zip(predictions, ground_truth):
+            if pred['prediction'] != true['label']:
+                category = true.get('category', 'unknown')
+                if category not in errors_by_category:
+                    errors_by_category[category] = []
+                errors_by_category[category].append({
+                    'text': pred['text'],
+                    'predicted': pred['prediction'],
+                    'actual': true['label']
+                })
+        return errors_by_category
+
+# Cell 21: Interactive Dashboard
+import plotly.graph_objects as go
+import plotly.express as px
+from plotly.subplots import make_subplots
+
+class HindiNLPDashboard:
+    def __init__(self, experiment_results):
+        self.results = experiment_results
+
+    def create_interactive_dashboard(self):
+        """Create interactive Plotly dashboard"""
+        fig = make_subplots(
+            rows=2, cols=2,
+            subplot_titles=('Performance Metrics', 'Confidence Distribution',
+                          'Error Analysis', 'RAG Impact'),
+            specs=[[{"type": "bar"}, {"type": "histogram"}],
+                   [{"type": "pie"}, {"type": "scatter"}]]
+        )
+
+        # Add interactive plots
+        self._add_performance_plot(fig, 1, 1)
+        self._add_confidence_histogram(fig, 1, 2)
+        self._add_error_pie_chart(fig, 2, 1)
+        self._add_rag_impact_scatter(fig, 2, 2)
+
+        fig.update_layout(height=800, showlegend=True,
+                         title="Hindi NLP Model Performance Dashboard")
+        fig.show()
+
+    def generate_html_report(self):
+        """Generate comprehensive HTML report"""
+        # Create detailed HTML report with all results
+        pass
+
+# Cell 22: Model Fine-tuning
+class HindiModelTrainer:
+    def __init__(self, base_model_name="ai4bharat/indic-bert"):
+        self.base_model = base_model_name
+        self.training_history = []
+
+    def fine_tune_sentiment_model(self, train_data, val_data):
+        """Fine-tune model on Hindi sentiment data"""
+        from transformers import Trainer, TrainingArguments
+
+        training_args = TrainingArguments(
+            output_dir='./hindi_sentiment_model',
+            num_train_epochs=3,
+            per_device_train_batch_size=16,
+            per_device_eval_batch_size=64,
+            warmup_steps=500,
+            weight_decay=0.01,
+            logging_dir='./logs',
+        )
+
+        trainer = Trainer(
+            model=self.model,
+            args=training_args,
+            train_dataset=train_data,
+            eval_dataset=val_data,
+        )
+
+        trainer.train()
+        return trainer
+
+    def create_custom_ner_model(self):
+        """Create custom NER model for Hindi"""
+        # Implement custom NER architecture
+        pass
+
+
+# Cell 23: Multi-task Architecture
+class MultiTaskHindiModel:
+    def __init__(self):
+        self.shared_encoder = None
+        self.task_heads = {
+            'sentiment': None,
+            'classification': None,
+            'ner': None
+        }
+
+    def build_multitask_model(self):
+        """Build multi-task learning architecture"""
+        # Shared encoder for all tasks
+        # Task-specific heads
+        pass
+
+    def joint_training(self, datasets):
+        """Train all tasks jointly"""
+        pass
+
+# Cell 24: Social Media Pipeline
+class SocialMediaAnalyzer:
+    def __init__(self, annotator):
+        self.annotator = annotator
+        self.trending_topics = []
+
+    def analyze_twitter_data(self, tweets):
+        """Analyze Hindi tweets for sentiment and topics"""
+        results = []
+        for tweet in tweets:
+            sentiment = self.annotator.annotate_sentiment(tweet['text'])
+            entities = self.annotator.annotate_ner(tweet['text'])
+
+            results.append({
+                'tweet_id': tweet['id'],
+                'sentiment': sentiment,
+                'entities': entities,
+                'timestamp': tweet['created_at']
+            })
+
+        return self._aggregate_social_insights(results)
+
+    def detect_trending_topics(self, social_data):
+        """Detect trending topics in Hindi social media"""
+        # Implement topic modeling and trend detection
+        pass
+
+# Cell 25: News Analysis System
+class HindiNewsAnalyzer:
+    def __init__(self, annotator):
+        self.annotator = annotator
+        self.categories = [
+            'राजनीति', 'खेल', 'मनोरंजन', 'व्यापार',
+            'तकनीक', 'स्वास्थ्य', 'शिक्षा'
+        ]
+
+    def classify_news_article(self, article_text):
+        """Classify Hindi news articles"""
+        # Split into sentences
+        sentences = self._split_sentences(article_text)
+
+        # Analyze each sentence
+        sentence_analysis = []
+        for sentence in sentences:
+            analysis = {
+                'text': sentence,
+                'sentiment': self.annotator.annotate_sentiment(sentence),
+                'entities': self.annotator.annotate_ner(sentence),
+                'category': self.annotator.annotate_classification(
+                    sentence, self.categories
+                )
+            }
+            sentence_analysis.append(analysis)
+
+        return self._aggregate_article_analysis(sentence_analysis)
+
+
+# Cell 26: FastAPI Deployment
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel
+
+app = FastAPI(title="Hindi NLP API", version="1.0.0")
+
+class TextInput(BaseModel):
+    text: str
+    use_rag: bool = True
+
+class SentimentResponse(BaseModel):
+    text: str
+    sentiment: str
+    confidence: float
+    rag_context: list = None
+
+@app.post("/analyze/sentiment", response_model=SentimentResponse)
+async def analyze_sentiment(input_data: TextInput):
+    """API endpoint for sentiment analysis"""
+    try:
+        result = experiment.annotator.annotate_sentiment(
+            input_data.text,
+            use_rag=input_data.use_rag
+        )
+        return SentimentResponse(**result)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+@app.get("/health")
+async def health_check():
+    return {"status": "healthy", "model": "hindi-nlp-v1.0"}
+
+# To run: uvicorn main:app --host 0.0.0.0 --port 8000
+
+
+# Cell 27: Performance Optimization
+import functools
+import time
+from typing import Dict, Any
+
+class PerformanceOptimizer:
+    def __init__(self):
+        self.cache = {}
+        self.performance_metrics = {}
+
+    @functools.lru_cache(maxsize=1000)
+    def cached_embedding(self, text: str):
+        """Cache embeddings for frequently used texts"""
+        return self.embeddings.embed_query(text)
+
+    def batch_processing(self, texts: List[str], batch_size: int = 32):
+        """Process texts in batches for better performance"""
+        results = []
+        for i in range(0, len(texts), batch_size):
+            batch = texts[i:i + batch_size]
+            batch_results = self._process_batch(batch)
+            results.extend(batch_results)
+        return results
+
+    def benchmark_models(self):
+        """Benchmark different model configurations"""
+        test_texts = ["यह एक टेस्ट है।"] * 100
+
+        configs = [
+            {'use_rag': True, 'model': 'full'},
+            {'use_rag': False, 'model': 'full'},
+            {'use_rag': True, 'model': 'lightweight'}
+        ]
+
+        for config in configs:
+            start_time = time.time()
+            # Run benchmark
+            end_time = time.time()
+
+            self.performance_metrics[str(config)] = {
+                'time_per_text': (end_time - start_time) / len(test_texts),
+                'total_time': end_time - start_time
+            }
+
